@@ -1,0 +1,500 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  Upload, MousePointer2, Paintbrush, Undo, Redo, 
+  Settings2, Download, Play, Square, Server, 
+  ShieldCheck, Loader2, Maximize, ZoomIn, ZoomOut, CheckCircle2, Trash2, Eraser, Image as ImageIcon,
+  SplitSquareHorizontal, AlertCircle, Sparkles, Zap, Hand, Move, Layout, UserSquare
+} from 'lucide-react';
+
+// --- 常量定义 ---
+const Tool = {
+  BRUSH: 'brush',
+  ERASER: 'eraser',
+  MOVE: 'move' 
+};
+
+const Scenario = {
+  GENERAL: 'general',       // 通用修复
+  MEDIA: 'media',           // 影视/播放器水印
+  ID_PHOTO: 'id_photo',     // 证件照/背景防伪
+  STRUCTURE: 'structure'    // 复杂几何结构重组
+};
+
+const TaskState = {
+  QUEUED: 'QUEUED',
+  PROCESSING: 'PROCESSING',
+  COMPLETED: 'COMPLETED',
+  ERROR: 'ERROR',
+  DESTROYED: 'DESTROYED'
+};
+
+const apiKey = ""; // 运行时提供
+
+// --- 工具函数：API 调用与指数退避重试 ---
+const fetchGeminiWithRetry = async (payload, retries = 5) => {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-preview:generateContent?key=${apiKey}`;
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  
+  for (let i = 0; i < retries; i++) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error(`API Error: ${response.status}`);
+      return await response.json();
+    } catch (err) {
+      if (i === retries - 1) throw err;
+      await new Promise(r => setTimeout(r, delays[i]));
+    }
+  }
+};
+
+export default function App() {
+  const [activeTool, setActiveTool] = useState(Tool.BRUSH);
+  const [activeScenario, setActiveScenario] = useState(Scenario.GENERAL);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [zoom, setZoom] = useState(100);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  
+  // 参数
+  const [brushSize, setBrushSize] = useState(40);
+  const [feathering, setFeathering] = useState(15); 
+  
+  // 核心数据
+  const [tasks, setTasks] = useState([]);
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [originalImg, setOriginalImg] = useState(null);
+  const [displaySrc, setDisplaySrc] = useState(null);
+  const [resultSrc, setResultSrc] = useState(null);
+  const [showComparison, setShowComparison] = useState(false);
+  const [sliderPos, setSliderPos] = useState(50);
+  const [isDraggingSlider, setIsDraggingSlider] = useState(false);
+  
+  // Refs
+  const containerRef = useRef(null);
+  const imageCanvasRef = useRef(null);
+  const maskCanvasRef = useRef(null);
+  
+  // 交互状态
+  const isDrawing = useRef(false);
+  const isPanning = useRef(false);
+  const panStart = useRef({ x: 0, y: 0 });
+  const lastPos = useRef({ x: 0, y: 0 });
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+
+  // --- 坐标与视图处理器 ---
+  const getMousePos = useCallback((e) => {
+    const canvas = maskCanvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY
+    };
+  }, []);
+
+  const handleZoom = (delta) => setZoom(prev => Math.max(10, Math.min(800, prev + delta)));
+  const resetViewport = () => { setZoom(100); setOffset({ x: 0, y: 0 }); };
+
+  const clearMask = useCallback(() => {
+    const ctx = maskCanvasRef.current?.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, canvasSize.width, canvasSize.height);
+  }, [canvasSize]);
+
+  const stopInteraction = useCallback(() => {
+    isDrawing.current = false;
+    isPanning.current = false;
+  }, []);
+
+  // --- 鼠标/触摸事件 ---
+  const handleMouseDown = (e) => {
+    if (showComparison) return;
+    if (activeTool === Tool.MOVE) {
+      isPanning.current = true;
+      panStart.current = { x: e.clientX - offset.x, y: e.clientY - offset.y };
+      return;
+    }
+    if (activeTool === Tool.BRUSH || activeTool === Tool.ERASER) {
+      isDrawing.current = true;
+      lastPos.current = getMousePos(e);
+    }
+  };
+
+  const handleMouseMove = (e) => {
+    if (isPanning.current) {
+      setOffset({ x: e.clientX - panStart.current.x, y: e.clientY - panStart.current.y });
+      return;
+    }
+    if (isDrawing.current) {
+      const pos = getMousePos(e);
+      const ctx = maskCanvasRef.current?.getContext('2d');
+      if (!ctx) return;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = brushSize;
+      ctx.globalCompositeOperation = activeTool === Tool.BRUSH ? 'source-over' : 'destination-out';
+      ctx.strokeStyle = 'rgba(255, 0, 0, 1)';
+      ctx.beginPath();
+      ctx.moveTo(lastPos.current.x, lastPos.current.y);
+      ctx.lineTo(pos.x, pos.y);
+      ctx.stroke();
+      lastPos.current = pos;
+    }
+  };
+
+  // --- 图像导入 ---
+  const handleFileUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onload = () => {
+        setOriginalImg(img);
+        const cw = containerRef.current.clientWidth - 80;
+        const ch = containerRef.current.clientHeight - 80;
+        const ratio = Math.min(cw / img.width, ch / img.height, 1);
+        const w = img.width * ratio;
+        const h = img.height * ratio;
+        setCanvasSize({ width: w, height: h });
+        setDisplaySrc(ev.target.result);
+        setResultSrc(null);
+        setShowComparison(false);
+        setImageLoaded(true);
+        resetViewport();
+        setTimeout(() => {
+          const ctx = imageCanvasRef.current?.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          maskCanvasRef.current.getContext('2d').clearRect(0,0,w,h);
+        }, 50);
+      };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // --- 场景提示词矩阵生成器 ---
+  const getPromptForScenario = (scenario) => {
+    switch(scenario) {
+      case Scenario.MEDIA:
+        return "TASK: REMOVE MEDIA PLAYER OVERLAYS. The red areas contain logos, play buttons, or translucent watermarks from a video player. Reconstruct the cinematic background texture, film grain, and lighting. If it's a bokeh background, maintain the soft blur consistency. Output only the clean image.";
+      case Scenario.ID_PHOTO:
+        return "TASK: ID PHOTO BACKGROUND RESTORATION. The red areas hide security watermarks or text on a studio background. Reconstruct a perfectly clean, smooth solid color or natural gradient background. Ensure the shadow falling from the subject remains physically accurate. No texture artifacts allowed.";
+      case Scenario.STRUCTURE:
+        return "TASK: COMPLEX STRUCTURAL INPAINTING. The red areas cross complex geometric lines or architectural patterns. Perfectly align and continue the straight lines, curves, and perspective of the objects behind the red paint. Maintain edge sharpness.";
+      default:
+        return "TASK: GENERAL INPAINTING. Remove red areas and seamlessly blend the background using surrounding textures and lighting patterns. High-fidelity result required.";
+    }
+  };
+
+  // --- 核心：AI 极致修复引擎 ---
+  const handleExecuteAI = async () => {
+    if (!imageLoaded || !originalImg) return;
+    const mCtx = maskCanvasRef.current.getContext('2d');
+    const maskData = mCtx.getImageData(0, 0, canvasSize.width, canvasSize.height).data;
+    let hasMask = false;
+    for (let i = 3; i < maskData.length; i += 4) { if (maskData[i] > 10) { hasMask = true; break; } }
+    if (!hasMask) return alert("请先涂抹水印区域。建议根据类型选择右侧的模型能力模式。");
+
+    const tid = Date.now();
+    const newTask = { id: tid, name: `超清修复_${tasks.length+1}.png`, state: TaskState.PROCESSING, progress: 10, statusText: "初始化模型场景上下文...", createdAt: new Date().toLocaleTimeString() };
+    setTasks(prev => [newTask, ...prev]);
+
+    const update = (obj) => setTasks(ts => ts.map(t => t.id === tid ? { ...t, ...obj } : t));
+
+    try {
+      const ow = originalImg.width;
+      const oh = originalImg.height;
+      const fullCanvas = document.createElement('canvas');
+      fullCanvas.width = ow; fullCanvas.height = oh;
+      const fCtx = fullCanvas.getContext('2d');
+      fCtx.drawImage(originalImg, 0, 0);
+
+      const scaleMask = document.createElement('canvas');
+      scaleMask.width = ow; scaleMask.height = oh;
+      const smCtx = scaleMask.getContext('2d');
+      smCtx.drawImage(maskCanvasRef.current, 0, 0, ow, oh);
+      fCtx.drawImage(scaleMask, 0, 0);
+
+      const base64 = fullCanvas.toDataURL('image/png').split(',')[1];
+
+      update({ progress: 40, statusText: `正在使用 [${activeScenario}] 模式重绘纹理...` });
+
+      const payload = {
+        contents: [{
+          role: "user",
+          parts: [
+            { text: getPromptForScenario(activeScenario) },
+            { inlineData: { mimeType: "image/png", data: base64 } }
+          ]
+        }],
+        generationConfig: { responseModalities: ["TEXT", "IMAGE"] }
+      };
+
+      const res = await fetchGeminiWithRetry(payload);
+      const outB64 = res.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
+      if (!outB64) throw new Error("模型响应异常，请尝试更换模式或缩小涂抹范围。");
+
+      update({ progress: 80, statusText: "执行像素级羽化合成..." });
+
+      const aiImg = new Image();
+      aiImg.src = `data:image/png;base64,${outB64}`;
+      await aiImg.decode();
+
+      const blendCanvas = document.createElement('canvas');
+      blendCanvas.width = ow; blendCanvas.height = oh;
+      const bCtx = blendCanvas.getContext('2d');
+      bCtx.drawImage(aiImg, 0, 0, ow, oh);
+      const aiPx = bCtx.getImageData(0, 0, ow, oh);
+      bCtx.clearRect(0, 0, ow, oh);
+      bCtx.drawImage(originalImg, 0, 0);
+      const origPx = bCtx.getImageData(0, 0, ow, oh);
+      const maskPx = smCtx.getImageData(0, 0, ow, oh);
+      const final = bCtx.createImageData(ow, oh);
+
+      for (let i = 0; i < maskPx.data.length; i += 4) {
+        const weight = maskPx.data[i + 3] / 255;
+        final.data[i] = aiPx.data[i] * weight + origPx.data[i] * (1 - weight);
+        final.data[i+1] = aiPx.data[i+1] * weight + origPx.data[i+1] * (1 - weight);
+        final.data[i+2] = aiPx.data[i+2] * weight + origPx.data[i+2] * (1 - weight);
+        final.data[i+3] = 255;
+      }
+      bCtx.putImageData(final, 0, 0);
+
+      setResultSrc(blendCanvas.toDataURL('image/png'));
+      setShowComparison(true);
+      setSliderPos(50);
+      update({ state: TaskState.COMPLETED, progress: 100, statusText: "重构完成：已根据场景优化细节。" });
+    } catch (e) {
+      update({ state: TaskState.ERROR, progress: 100, statusText: "处理失败: " + String(e.message) });
+    }
+  };
+
+  const handleDownload = (tid) => {
+    if (!resultSrc) return;
+    const a = document.createElement('a');
+    a.download = `VX_Pro_Output_${Date.now()}.png`;
+    a.href = resultSrc;
+    a.click();
+    setResultSrc(null); setShowComparison(false); clearMask();
+    setTasks(ts => ts.map(t => t.id === tid ? { ...t, state: TaskState.DESTROYED, statusText: "本地数据已销毁。" } : t));
+  };
+
+  useEffect(() => {
+    const up = () => setIsDraggingSlider(false);
+    const move = (e) => {
+      if (!isDraggingSlider) return;
+      const rect = containerRef.current.querySelector('.canvas-wrapper').getBoundingClientRect();
+      const x = Math.max(0, Math.min((e.clientX || e.touches?.[0]?.clientX) - rect.left, rect.width));
+      setSliderPos((x / rect.width) * 100);
+    };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+    return () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+  }, [isDraggingSlider]);
+
+  return (
+    <div className="flex flex-col h-screen bg-[#050505] text-[#A0A0A0] font-sans selection:bg-blue-600/30 overflow-hidden text-left">
+      
+      {/* Top Bar */}
+      <header className="h-14 border-b border-white/5 flex items-center justify-between px-6 bg-[#0A0A0A] z-20">
+        <div className="flex items-center space-x-3">
+          <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-500/20">
+            <Zap className="w-5 h-5 text-white fill-current" />
+          </div>
+          <h1 className="font-black text-sm tracking-[0.4em] text-white uppercase italic">Project Vision-X <span className="text-white/20 font-light not-italic ml-2 tracking-normal uppercase text-[10px]">Pro Edition</span></h1>
+        </div>
+        <div className="flex items-center space-x-4">
+          <div className="text-[9px] font-black uppercase tracking-tighter text-emerald-500 bg-emerald-500/5 px-3 py-1 rounded-full border border-emerald-500/10 flex items-center">
+            <ShieldCheck className="w-3 h-3 mr-1.5" />
+            全分辨率场景感知模式已就绪
+          </div>
+        </div>
+      </header>
+
+      <div className="flex flex-1 overflow-hidden">
+        
+        {/* Left Toolbar */}
+        <aside className="w-16 border-r border-white/5 bg-[#0A0A0A] flex flex-col items-center py-6 z-30 space-y-6">
+          <label className="p-3 bg-blue-600/10 text-blue-400 rounded-2xl hover:bg-blue-600/20 transition-all cursor-pointer">
+            <Upload className="w-5 h-5" />
+            <input type="file" accept="image/*" className="hidden" onChange={handleFileUpload} />
+          </label>
+
+          <div className="flex-1 flex flex-col items-center space-y-4">
+            <button onClick={() => setActiveTool(Tool.MOVE)} className={`w-10 h-10 flex items-center justify-center rounded-xl ${activeTool === Tool.MOVE ? 'bg-white/10 text-white shadow-inner border border-white/10' : 'hover:text-white'}`} title="抓手 (平移)"><Hand className="w-5 h-5" /></button>
+            <button onClick={() => { setActiveTool(Tool.BRUSH); setShowComparison(false); }} className={`w-10 h-10 flex items-center justify-center rounded-xl ${activeTool === Tool.BRUSH && !showComparison ? 'bg-blue-600 text-white shadow-lg' : 'hover:text-white'}`} title="画笔 (红色掩膜)"><Paintbrush className="w-5 h-5" /></button>
+            <button onClick={() => { setActiveTool(Tool.ERASER); setShowComparison(false); }} className={`w-10 h-10 flex items-center justify-center rounded-xl ${activeTool === Tool.ERASER && !showComparison ? 'bg-white/10 text-white border border-white/5' : 'hover:text-white'}`} title="橡皮擦"><Eraser className="w-5 h-5" /></button>
+            
+            {resultSrc && (
+              <button onClick={() => { setShowComparison(!showComparison); if(!showComparison) setActiveTool(Tool.MOVE); }} className={`w-10 h-10 flex items-center justify-center rounded-xl border border-indigo-500/30 ${showComparison ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-600/20' : 'text-indigo-400 bg-indigo-500/5'}`} title="对比视图"><SplitSquareHorizontal className="w-5 h-5" /></button>
+            )}
+
+            <div className="h-px w-6 bg-white/5" />
+            <button onClick={clearMask} className="w-10 h-10 flex items-center justify-center hover:text-red-500 transition-colors" title="清除所有涂抹"><Trash2 className="w-5 h-5" /></button>
+          </div>
+
+          <button onClick={() => setAdvancedOpen(!advancedOpen)} className={`w-10 h-10 flex items-center justify-center rounded-xl ${advancedOpen ? 'bg-white/10 text-white' : 'hover:text-white'}`}><Settings2 className="w-5 h-5" /></button>
+        </aside>
+
+        {/* Advanced Panel (Integrated Mode Switcher) */}
+        {advancedOpen && (
+          <aside className="w-72 border-r border-white/5 bg-[#080808] p-6 space-y-8 animate-in slide-in-from-left">
+            <header className="space-y-1 text-left">
+              <h3 className="text-[10px] font-black text-white/40 tracking-[0.3em] uppercase">Engine Capabilities</h3>
+              <p className="text-[9px] italic">根据水印复杂度选择模型重绘逻辑。</p>
+            </header>
+            
+            <div className="space-y-6 text-left">
+              {/* Scenario Modes */}
+              <div className="space-y-3">
+                <span className="text-[11px] font-bold uppercase text-white/60 tracking-wider">重构模式 / Capability</span>
+                <div className="grid grid-cols-1 gap-2">
+                  <button onClick={()=>setActiveScenario(Scenario.GENERAL)} className={`flex items-center space-x-3 px-3 py-2.5 rounded-xl border text-[11px] transition-all ${activeScenario === Scenario.GENERAL ? 'bg-blue-600/10 border-blue-500 text-white' : 'bg-white/5 border-transparent hover:border-white/10 text-white/40'}`}>
+                    <Sparkles className="w-4 h-4" />
+                    <span>通用修复 (通用)</span>
+                  </button>
+                  <button onClick={()=>setActiveScenario(Scenario.MEDIA)} className={`flex items-center space-x-3 px-3 py-2.5 rounded-xl border text-[11px] transition-all ${activeScenario === Scenario.MEDIA ? 'bg-blue-600/10 border-blue-500 text-white' : 'bg-white/5 border-transparent hover:border-white/10 text-white/40'}`}>
+                    <Layout className="w-4 h-4" />
+                    <span>影视水印 (播放器/LOGO)</span>
+                  </button>
+                  <button onClick={()=>setActiveScenario(Scenario.ID_PHOTO)} className={`flex items-center space-x-3 px-3 py-2.5 rounded-xl border text-[11px] transition-all ${activeScenario === Scenario.ID_PHOTO ? 'bg-blue-600/10 border-blue-500 text-white' : 'bg-white/5 border-transparent hover:border-white/10 text-white/40'}`}>
+                    <UserSquare className="w-4 h-4" />
+                    <span>证件修复 (背景网格/颗粒)</span>
+                  </button>
+                  <button onClick={()=>setActiveScenario(Scenario.STRUCTURE)} className={`flex items-center space-x-3 px-3 py-2.5 rounded-xl border text-[11px] transition-all ${activeScenario === Scenario.STRUCTURE ? 'bg-blue-600/10 border-blue-500 text-white' : 'bg-white/5 border-transparent hover:border-white/10 text-white/40'}`}>
+                    <Maximize className="w-4 h-4" />
+                    <span>结构补全 (线条/建筑)</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="h-px bg-white/5" />
+
+              {/* Brush Settings */}
+              <div className="space-y-4">
+                <div className="flex justify-between text-[11px] font-bold uppercase"><span>笔触尺寸</span><span className="text-blue-400 font-mono">{brushSize}px</span></div>
+                <input type="range" min="5" max="250" value={brushSize} onChange={(e)=>setBrushSize(parseInt(e.target.value))} className="w-full accent-blue-600 h-1 bg-white/5 rounded-full appearance-none cursor-pointer" />
+              </div>
+
+              <div className="space-y-4 pt-2 text-left">
+                <div className="flex justify-between text-[11px] font-bold uppercase"><span>羽化阈值</span><span className="text-emerald-400 font-mono">{feathering}px</span></div>
+                <input type="range" min="0" max="100" value={feathering} onChange={(e)=>setFeathering(parseInt(e.target.value))} className="w-full accent-emerald-500 h-1 bg-white/5 rounded-full appearance-none cursor-pointer" />
+                <p className="text-[9px] text-white/20">调整边缘融合精度，适配复杂背景。</p>
+              </div>
+
+              <button onClick={resetViewport} className="w-full py-2 bg-white/5 border border-white/10 rounded-lg text-[10px] font-bold uppercase hover:bg-white/10 transition-colors">复位工作区视角</button>
+            </div>
+          </aside>
+        )}
+
+        {/* Main Workspace */}
+        <main 
+          ref={containerRef}
+          className="flex-1 relative bg-[#040404] overflow-hidden flex items-center justify-center cursor-default"
+          onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={stopInteraction} onMouseLeave={stopInteraction}
+          style={{ cursor: activeTool === Tool.MOVE ? (isPanning.current ? 'grabbing' : 'grab') : 'crosshair' }}
+        >
+          <div className="absolute inset-0 pointer-events-none opacity-[0.02]" style={{ backgroundImage: 'radial-gradient(#fff 1px, transparent 1px)', backgroundSize: '40px 40px' }}></div>
+          
+          {imageLoaded ? (
+            <div 
+              className="canvas-wrapper relative shadow-[0_0_100px_rgba(0,0,0,0.8)] origin-center transition-transform duration-75 border border-white/5"
+              style={{ transform: `translate(${offset.x}px, ${offset.y}px) scale(${zoom / 100})`, width: canvasSize.width, height: canvasSize.height }}
+            >
+              {showComparison && resultSrc ? (
+                 <div className="absolute inset-0 w-full h-full overflow-hidden">
+                   <div className="absolute inset-0 w-full h-full">
+                     <img src={displaySrc} alt="Orig" className="w-full h-full object-contain" />
+                     <canvas ref={(c)=>{if(c && maskCanvasRef.current) { const ctx = c.getContext('2d'); ctx.clearRect(0,0,canvasSize.width,canvasSize.height); ctx.drawImage(maskCanvasRef.current,0,0); }}} width={canvasSize.width} height={canvasSize.height} className="absolute inset-0 opacity-30 pointer-events-none" />
+                   </div>
+                   <div className="absolute inset-0 w-full h-full z-10" style={{ clipPath: `inset(0 0 0 ${sliderPos}%)` }}>
+                     <img src={resultSrc} alt="Res" className="w-full h-full object-contain" />
+                   </div>
+                   <div className="absolute top-0 bottom-0 w-[1.5px] bg-white/50 cursor-ew-resize z-20 shadow-[0_0_15px_rgba(255,255,255,0.4)]" style={{ left: `calc(${sliderPos}% - 0.75px)` }} onMouseDown={(e)=>{e.stopPropagation(); setIsDraggingSlider(true);}}>
+                     <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-8 bg-[#111] border border-white/10 rounded-full flex items-center justify-center shadow-2xl backdrop-blur-md">
+                        <Move className="w-3.5 h-3.5 text-white/80" />
+                     </div>
+                   </div>
+                   <div className="absolute top-4 left-4 bg-black/60 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest text-white/30 backdrop-blur-md border border-white/5">Raw Source</div>
+                   <div className="absolute top-4 right-4 bg-indigo-600/90 px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-widest text-white backdrop-blur-md shadow-lg">Vision-X Pro Output</div>
+                 </div>
+              ) : (
+                <div className="absolute inset-0 w-full h-full bg-[#0A0A0A]">
+                  <canvas ref={imageCanvasRef} width={canvasSize.width} height={canvasSize.height} className="absolute inset-0 pointer-events-none" />
+                  <canvas ref={maskCanvasRef} width={canvasSize.width} height={canvasSize.height} className="absolute inset-0 mix-blend-screen opacity-90 transition-opacity" />
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center space-y-6 opacity-20">
+              <ImageIcon className="w-20 h-20 text-white/10" />
+              <div className="space-y-1">
+                <p className="text-[10px] font-black uppercase tracking-[0.4em] text-white">Awaiting Neural Input</p>
+                <p className="text-[8px] italic text-white/50">Support: Media Watermarks, ID Grids, Complex Textures</p>
+              </div>
+            </div>
+          )}
+
+          {/* Zoom UI */}
+          {imageLoaded && (
+            <div className="absolute bottom-8 flex items-center space-x-2 bg-black/80 backdrop-blur-2xl border border-white/5 p-2 rounded-2xl z-40 shadow-2xl">
+              <button onClick={()=>handleZoom(-10)} className="p-2.5 hover:bg-white/5 rounded-xl transition-colors"><ZoomOut className="w-4 h-4" /></button>
+              <div className="px-5 text-[11px] font-mono font-black text-blue-500 w-20 text-center border-x border-white/5">{zoom}%</div>
+              <button onClick={()=>handleZoom(10)} className="p-2.5 hover:bg-white/5 rounded-xl transition-colors"><ZoomIn className="w-4 h-4" /></button>
+            </div>
+          )}
+        </main>
+
+        {/* Pipeline Sidebar */}
+        <aside className="w-85 border-l border-white/5 bg-[#080808] flex flex-col z-10 shadow-[-20px_0_40px_rgba(0,0,0,0.5)]">
+          <div className="p-8 border-b border-white/5 bg-[#0A0A0A] flex justify-between items-center">
+            <h2 className="text-[10px] font-black text-white/30 tracking-[0.4em] uppercase">Render Pipeline</h2>
+            <div className={`w-2 h-2 rounded-full ${tasks.some(t=>t.state===TaskState.PROCESSING)? 'bg-blue-500 animate-pulse' : 'bg-white/5'}`} />
+          </div>
+          <div className="p-8">
+            <button 
+              onClick={handleExecuteAI} 
+              disabled={!imageLoaded || tasks.some(t => t.state === TaskState.PROCESSING)} 
+              className="w-full py-5 bg-gradient-to-br from-indigo-600 to-blue-700 text-white font-black text-[11px] uppercase tracking-[0.3em] rounded-2xl shadow-xl shadow-indigo-600/20 hover:from-indigo-500 hover:to-blue-600 disabled:opacity-20 transition-all flex items-center justify-center space-x-3 active:scale-[0.98]"
+            >
+              {tasks.some(t => t.state === TaskState.PROCESSING) ? <Loader2 className="w-5 h-5 animate-spin" /> : <Play className="w-5 h-5 fill-current" />}
+              <span>Execute Reconstruction</span>
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto p-8 space-y-6 pt-0 text-left">
+            {tasks.length === 0 ? (
+              <div className="flex flex-col items-center justify-center h-48 opacity-10 space-y-4">
+                <Server className="w-12 h-12" />
+                <p className="text-[9px] font-black uppercase tracking-widest">Idle Engine Status</p>
+              </div>
+            ) : (
+              tasks.map(t => (
+                <div key={t.id} className="bg-white/[0.03] border border-white/5 rounded-3xl p-5 space-y-4 relative overflow-hidden transition-all hover:bg-white/[0.05]">
+                  <div className={`absolute bottom-0 left-0 h-1.5 transition-all duration-1000 ${t.state === TaskState.ERROR ? 'bg-red-600' : 'bg-indigo-600 shadow-[0_0_10px_rgba(79,70,229,0.5)]'}`} style={{ width: `${t.progress}%` }} />
+                  <div className="flex items-center space-x-4">
+                    {t.state === TaskState.PROCESSING ? <Loader2 className="w-4 h-4 animate-spin text-blue-400" /> : t.state === TaskState.COMPLETED ? <CheckCircle2 className="w-4 h-4 text-emerald-500" /> : <AlertCircle className="w-4 h-4 text-red-500" />}
+                    <div className="flex flex-col">
+                      <span className="text-[11px] font-bold text-white/80 truncate w-36 tracking-tight uppercase italic">{String(t.name)}</span>
+                      <span className="text-[8px] font-mono opacity-20">{t.createdAt}</span>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-white/40 italic font-medium leading-tight">{String(t.statusText)}</p>
+                  <div className="flex justify-end pt-2">
+                    {t.state === TaskState.COMPLETED && (
+                      <button onClick={()=>handleDownload(t.id)} className="bg-white text-black text-[10px] font-black uppercase px-4 py-2 rounded-xl hover:bg-blue-600 hover:text-white transition-all shadow-lg">Download Asset</button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </aside>
+
+      </div>
+    </div>
+  );
+}
